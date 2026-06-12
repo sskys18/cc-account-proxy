@@ -70,6 +70,14 @@ export function createProxy(d: ProxyDeps) {
   return createServer(async (req: IncomingMessage, res: ServerResponse) => {
     const { session, rest } = parsePath(req.url ?? "/");
 
+    if (req.method === "POST" && rest === "/admin/revive-all") {
+      d.cooldown.clearAll();
+      void d.state.write({ ...sessions }).catch(() => {});
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ revived: true }));
+      return;
+    }
+
     // Base reachability check from Claude Code (HEAD /s/<id>) and our healthz.
     if (req.method === "HEAD" || rest === "/healthz") {
       res.writeHead(200, { "content-type": "application/json" });
