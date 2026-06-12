@@ -5,6 +5,7 @@ import type { CredentialStore } from "./credentialStore.js";
 import type { CapacitySelector } from "./selector.js";
 import type { CooldownRegistry } from "./cooldown.js";
 import type { StateWriter } from "./state.js";
+import type { Planner } from "./planner.js";
 import { parseUsage } from "./usage.js";
 import type { Usage } from "./types.js";
 
@@ -62,6 +63,7 @@ export interface ProxyDeps {
   cooldown: CooldownRegistry;
   usage: UsageStore;
   state: StateWriter;
+  planner: Planner;
 }
 
 export function createProxy(d: ProxyDeps) {
@@ -93,6 +95,7 @@ export function createProxy(d: ProxyDeps) {
     for (let attempt = 0; attempt < 3; attempt++) {
       const acct = d.selector.pick(session, model, tried);
       if (!acct) {
+        d.planner.poke();
         res.writeHead(429, { "content-type": "application/json", "retry-after": "300" });
         res.end(JSON.stringify({ error: { type: "all_accounts_cooling", earliestResetAt: d.selector.earliestReset() } }));
         return;

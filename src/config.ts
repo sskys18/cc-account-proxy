@@ -38,4 +38,15 @@ export const config = {
   repinHeadroom: Number(env.REPIN_HEADROOM ?? 0.1),
   /** Default cooldown when a 429 carries no parseable reset (ms). */
   defaultCooldownMs: Number(env.DEFAULT_COOLDOWN_MS ?? 5 * 60_000),
+
+  /** Opus planner. Disabled if PLANNER_ENABLED=0. */
+  plannerEnabled: (env.PLANNER_ENABLED ?? "1") !== "0",
+  plannerModel: env.PLANNER_MODEL ?? "claude-opus-4-8",
+  /** Console API key for the planner call. If unset, planner uses a currently
+   *  valid account access token (never forces a refresh). */
+  plannerApiKey: env.PLANNER_API_KEY ?? "",
+  /** Floor between planner runs (ms) — guards exhaustion-poke spam. */
+  plannerMinIntervalMs: Number(env.PLANNER_MIN_INTERVAL_MS ?? 10 * 60_000),
+  /** Fallback cadence when no reset boundary is known yet (ms). */
+  plannerIdleIntervalMs: Number(env.PLANNER_IDLE_INTERVAL_MS ?? 30 * 60_000),
 } as const;

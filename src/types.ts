@@ -47,3 +47,11 @@ export interface StateFile {
   sessions: Record<string, { account: string; lastSeen: number }>;
   pool: { allCooling: boolean; earliestResetAt: number };
 }
+
+export type SelectorMode = "reset-aware" | "fillfirst" | "roundrobin";
+
+export interface Plan {
+  mode: SelectorMode;
+  accounts: { label: string; priority: number }[];
+  rationale: string;
+}

@@ -1,5 +1,5 @@
 import { config } from "./config.js";
-import type { Account, Usage } from "./types.js";
+import type { Account, Usage, SelectorMode } from "./types.js";
 import type { CooldownRegistry } from "./cooldown.js";
 
 export interface UsageSource {
@@ -28,6 +28,9 @@ export class CapacitySelector {
   private cd: CooldownRegistry;
   private pins = new Map<string, string>(); // session -> label
   private rrCursor = 0;
+  private mode: SelectorMode = config.selector;
+  setMode(m: SelectorMode): void { this.mode = m; }
+  getMode(): SelectorMode { return this.mode; }
 
   constructor(
     store: { list(): Account[]; get(l: string): Account | undefined },
@@ -63,11 +66,11 @@ export class CapacitySelector {
     const tier = pool.filter((a) => a.priority === topPriority);
 
     let chosen: Account;
-    if (config.selector === "roundrobin") {
+    if (this.mode === "roundrobin") {
       tier.sort((a, b) => a.label.localeCompare(b.label));
       chosen = tier[this.rrCursor % tier.length]!;
       this.rrCursor++;
-    } else if (config.selector === "fillfirst") {
+    } else if (this.mode === "fillfirst") {
       // Drain the lowest-headroom (but still eligible) account first to stagger windows.
       chosen = tier.reduce((lo, a) =>
         headroom(this.usage.get(a.label), now) < headroom(this.usage.get(lo.label), now) ? a : lo);
