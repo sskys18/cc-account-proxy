@@ -1,104 +1,96 @@
-/**
- * Per-account token lifecycle. The whole point of the proxy lives here:
- *  - return a valid access token, refreshing proactively before expiry
- *  - single-flight: N concurrent requests for the same account trigger ONE
- *    refresh, not N (a refresh-token race revokes the rotated token)
- *  - persist the rotated refresh token atomically the instant it arrives
- *  - mark an account dead (not silently retry) when refresh is rejected
- */
 import { config } from "./config.js";
-import type { Account, CredentialStore } from "./credentialStore.js";
-
-interface RefreshResponse {
-  access_token: string;
-  refresh_token?: string;
-  expires_in?: number; // seconds
-}
+import type { CredentialStore } from "./credentialStore.js";
+import type { Account } from "./types.js";
 
 export class TokenDeadError extends Error {}
 
+interface RefreshResponse { access_token: string; refresh_token?: string; expires_in?: number; }
+
 export class TokenManager {
   private store: CredentialStore;
-  /** label -> in-flight refresh promise (single-flight gate). */
   private inflight = new Map<string, Promise<Account>>();
+  private timer?: ReturnType<typeof setInterval>;
 
   constructor(store: CredentialStore) {
     this.store = store;
   }
 
-  /** Return a non-expired access token, refreshing if needed. */
   async getValidToken(label: string): Promise<string> {
-    const acct = this.store.get(label);
-    if (!acct) throw new Error(`unknown account: ${label}`);
-    if (acct.dead) throw new TokenDeadError(`account ${label} is dead`);
-
-    const fresh = acct.expiresAt - Date.now() > config.refreshSkewMs;
-    if (fresh) return acct.accessToken;
-    const refreshed = await this.refresh(label);
-    return refreshed.accessToken;
+    const a = this.store.get(label);
+    if (!a) throw new Error(`unknown account: ${label}`);
+    if (a.dead) throw new TokenDeadError(`account ${label} is dead`);
+    if (a.expiresAt - Date.now() > config.refreshLeadMs) return a.accessToken;
+    return (await this.refresh(label)).accessToken;
   }
 
-  /** Force a refresh regardless of expiry (used on a surprise 401). */
   async forceRefresh(label: string): Promise<string> {
-    const acct = await this.refresh(label, true);
-    return acct.accessToken;
+    return (await this.refresh(label, true)).accessToken;
+  }
+
+  /** Background loop: refresh any account within refreshLeadMs of expiry. */
+  startLoop(): void {
+    this.timer = setInterval(() => void this.tick(), config.refreshTickMs);
+    if (typeof this.timer.unref === "function") this.timer.unref();
+    void this.tick();
+  }
+  stopLoop(): void { if (this.timer) clearInterval(this.timer); }
+
+  private async tick(): Promise<void> {
+    const now = Date.now();
+    for (const a of this.store.list()) {
+      if (a.dead) continue;
+      if (a.expiresAt - now <= config.refreshLeadMs) {
+        await this.refresh(a.label).catch(() => {}); // dead-marking handled inside
+      }
+    }
   }
 
   private refresh(label: string, force = false): Promise<Account> {
-    const existing = this.inflight.get(label);
-    if (existing) return existing;
-
+    // A forced refresh (401 recovery) must NOT coalesce onto a non-forced
+    // in-flight promise that may early-return the still-cached token.
+    if (!force) {
+      const existing = this.inflight.get(label);
+      if (existing) return existing;
+    }
     const p = this.doRefresh(label, force).finally(() => {
-      this.inflight.delete(label);
+      if (this.inflight.get(label) === p) this.inflight.delete(label);
     });
     this.inflight.set(label, p);
     return p;
   }
 
   private async doRefresh(label: string, force: boolean): Promise<Account> {
-    const acct = this.store.get(label);
-    if (!acct) throw new Error(`unknown account: ${label}`);
-    if (acct.dead) throw new TokenDeadError(`account ${label} is dead`);
-
-    // Re-check inside the gate: a prior single-flight refresh may have already
-    // produced a fresh token while we were queued.
-    if (!force && acct.expiresAt - Date.now() > config.refreshSkewMs) {
-      return acct;
-    }
+    const a = this.store.get(label);
+    if (!a) throw new Error(`unknown account: ${label}`);
+    if (a.dead) throw new TokenDeadError(`account ${label} is dead`);
+    if (!force && a.expiresAt - Date.now() > config.refreshLeadMs) return a;
 
     let res: Response;
     try {
       res = await fetch(config.tokenEndpoint, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "anthropic-beta": config.oauthBeta },
         body: JSON.stringify({
           grant_type: "refresh_token",
-          refresh_token: acct.refreshToken,
+          refresh_token: a.refreshToken,
           client_id: config.clientId,
         }),
       });
     } catch (e: any) {
-      // Network error: transient, do NOT kill the account.
-      throw new Error(`refresh network error for ${label}: ${e?.message}`);
+      throw new Error(`refresh network error for ${label}: ${e?.message}`); // transient, not dead
     }
 
     if (res.status === 400 || res.status === 401) {
-      // Refresh token rejected -> terminal. Mark dead so we stop hammering.
       await this.store.update(label, { dead: true });
-      const text = await res.text().catch(() => "");
-      throw new TokenDeadError(`refresh rejected for ${label} (${res.status}): ${text}`);
+      throw new TokenDeadError(`refresh rejected for ${label} (${res.status})`);
     }
-    if (!res.ok) {
-      throw new Error(`refresh failed for ${label}: HTTP ${res.status}`);
-    }
+    if (!res.ok) throw new Error(`refresh failed for ${label}: HTTP ${res.status}`);
 
     const data = (await res.json()) as RefreshResponse;
-    const expiresAt = Date.now() + (data.expires_in ?? 3600) * 1000;
-    // Persist the (possibly rotated) refresh token immediately and atomically.
     return this.store.update(label, {
       accessToken: data.access_token,
-      refreshToken: data.refresh_token ?? acct.refreshToken,
-      expiresAt,
+      refreshToken: data.refresh_token ?? a.refreshToken,
+      expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000,
       dead: false,
     });
   }

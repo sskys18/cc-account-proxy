@@ -1,27 +1,24 @@
-/**
- * The HTTP front door. Raw node:http (no framework) so we can stream SSE
- * responses back untouched. Request bodies are small enough to buffer; that
- * buffer lets us derive a stable session id for sticky selection.
- */
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { createHash } from "node:crypto";
 import { config } from "./config.js";
 import { TokenManager, TokenDeadError } from "./tokenManager.js";
 import type { CredentialStore } from "./credentialStore.js";
-import type { Selector } from "./selector.js";
+import type { CapacitySelector } from "./selector.js";
+import type { CooldownRegistry } from "./cooldown.js";
+import type { StateWriter } from "./state.js";
+import { parseUsage } from "./usage.js";
+import type { Usage } from "./types.js";
 
-/** Hop-by-hop + auth headers we must not forward verbatim. */
 const STRIP = new Set([
-  "host",
-  "authorization",
-  "x-api-key",
-  "content-length",
-  "connection",
-  "proxy-connection",
-  "keep-alive",
-  "transfer-encoding",
-  "accept-encoding",
+  "host", "authorization", "x-api-key", "content-length", "connection",
+  "proxy-connection", "keep-alive", "transfer-encoding", "accept-encoding",
 ]);
+
+/** In-memory usage snapshots, exposed to the selector via UsageSource. */
+export class UsageStore {
+  private map = new Map<string, Usage>();
+  get(label: string): Usage | undefined { return this.map.get(label); }
+  set(label: string, u: Usage): void { this.map.set(label, u); }
+}
 
 function readBody(req: IncomingMessage): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -32,23 +29,15 @@ function readBody(req: IncomingMessage): Promise<Buffer> {
   });
 }
 
-/**
- * Session id for sticky selection. Prefer an explicit header; otherwise hash
- * the request "identity" (system prompt + model) so one Claude Code session
- * lands on one account across turns. Falls back to "default".
- */
-function sessionId(req: IncomingMessage, body: Buffer): string {
-  const explicit = req.headers["x-proxy-session"];
-  if (typeof explicit === "string" && explicit) return explicit;
-  try {
-    const json = JSON.parse(body.toString("utf8"));
-    const sys = typeof json.system === "string" ? json.system : JSON.stringify(json.system ?? "");
-    const seed = `${json.model ?? ""}:${sys.slice(0, 2048)}`;
-    if (seed.length > 2) return createHash("sha256").update(seed).digest("hex").slice(0, 16);
-  } catch {
-    /* non-JSON body (e.g. GET) -> default bucket */
-  }
-  return "default";
+/** Split "/s/<id>/v1/messages" → { session, rest:"/v1/messages" }. */
+function parsePath(url: string): { session: string; rest: string } {
+  const m = url.match(/^\/s\/([^/]+)(\/.*)?$/);
+  if (m) return { session: decodeURIComponent(m[1]!), rest: m[2] ?? "/" };
+  return { session: "default", rest: url };
+}
+
+function modelFromBody(body: Buffer): string {
+  try { return JSON.parse(body.toString("utf8")).model ?? "unknown"; } catch { return "unknown"; }
 }
 
 function buildHeaders(req: IncomingMessage, token: string): Headers {
@@ -58,135 +47,97 @@ function buildHeaders(req: IncomingMessage, token: string): Headers {
     h.set(k, Array.isArray(v) ? v.join(", ") : v);
   }
   h.set("authorization", `Bearer ${token}`);
-  // Ensure the OAuth beta flag is present (merge with any client-sent value).
-  const existing = req.headers["anthropic-beta"];
   const betas = new Set(
-    (Array.isArray(existing) ? existing.join(",") : existing ?? "")
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean),
+    (req.headers["anthropic-beta"] as string | undefined ?? "").split(",").map((s) => s.trim()).filter(Boolean),
   );
   betas.add(config.oauthBeta);
   h.set("anthropic-beta", [...betas].join(","));
   return h;
 }
 
-/** Parse a rate-limit reset into a cooldown deadline (epoch ms). */
-function cooldownUntil(res: Response): number {
-  const reset = res.headers.get("anthropic-ratelimit-unified-reset")
-    ?? res.headers.get("x-ratelimit-reset")
-    ?? res.headers.get("retry-after");
-  if (reset) {
-    const n = Number(reset);
-    if (Number.isFinite(n)) {
-      // retry-after is seconds-from-now; *-reset is usually epoch seconds.
-      return n > 1e6 ? n * 1000 : Date.now() + n * 1000;
-    }
-  }
-  return Date.now() + config.defaultCooldownMs;
-}
-
 export interface ProxyDeps {
   store: CredentialStore;
   tokens: TokenManager;
-  selector: Selector;
+  selector: CapacitySelector;
+  cooldown: CooldownRegistry;
+  usage: UsageStore;
+  state: StateWriter;
 }
 
-export function createProxy({ store, tokens, selector }: ProxyDeps) {
+export function createProxy(d: ProxyDeps) {
+  const sessions: Record<string, { account: string; lastSeen: number }> = {};
+
   return createServer(async (req: IncomingMessage, res: ServerResponse) => {
-    if (req.url === "/healthz") {
-      const accts = store.list().map((a) => ({
-        label: a.label,
-        dead: !!a.dead,
-        cooldownMs: a.cooldownUntil ? Math.max(0, a.cooldownUntil - Date.now()) : 0,
-        expiresInMs: a.expiresAt - Date.now(),
-      }));
+    const { session, rest } = parsePath(req.url ?? "/");
+
+    // Base reachability check from Claude Code (HEAD /s/<id>) and our healthz.
+    if (req.method === "HEAD" || rest === "/healthz") {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, accounts: accts }, null, 2));
+      res.end(rest === "/healthz" ? JSON.stringify({ ok: true }) : "");
       return;
     }
 
     let body: Buffer;
-    try {
-      body = await readBody(req);
-    } catch {
-      res.writeHead(400).end("bad request body");
-      return;
-    }
-
-    const sid = sessionId(req, body);
+    try { body = await readBody(req); } catch { res.writeHead(400).end("bad body"); return; }
+    const model = modelFromBody(body);
     const tried = new Set<string>();
 
-    // Up to 3 account attempts (current + 2 failovers) before giving up.
     for (let attempt = 0; attempt < 3; attempt++) {
-      const acct = selector.pick(sid, tried);
+      const acct = d.selector.pick(session, model, tried);
       if (!acct) {
-        res.writeHead(503, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "no healthy account available" }));
+        res.writeHead(429, { "content-type": "application/json", "retry-after": "300" });
+        res.end(JSON.stringify({ error: { type: "all_accounts_cooling", earliestResetAt: d.selector.earliestReset() } }));
         return;
       }
       tried.add(acct.label);
 
       let token: string;
-      try {
-        token = await tokens.getValidToken(acct.label);
-      } catch (e) {
-        if (e instanceof TokenDeadError) continue; // try next account
+      try { token = await d.tokens.getValidToken(acct.label); }
+      catch (e) {
+        if (e instanceof TokenDeadError) continue;
         res.writeHead(502).end(`token error: ${(e as Error).message}`);
         return;
       }
 
-      const target = config.upstreamBase + (req.url ?? "");
-      let upstream: Response;
+      const target = config.upstreamBase + rest; // rest already carries ?beta=true
+      let up: Response;
       try {
-        upstream = await fetch(target, {
+        up = await fetch(target, {
           method: req.method,
           headers: buildHeaders(req, token),
           body: req.method === "GET" || req.method === "HEAD" ? undefined : body,
         });
-      } catch (e) {
-        res.writeHead(502).end(`upstream error: ${(e as Error).message}`);
-        return;
-      }
+      } catch (e) { res.writeHead(502).end(`upstream error: ${(e as Error).message}`); return; }
 
-      // Surprise 401 -> token may be stale despite our skew; force one refresh.
-      if (upstream.status === 401 && attempt === 0) {
-        try {
-          await tokens.forceRefresh(acct.label);
-          tried.delete(acct.label); // allow an immediate retry on same account
-        } catch {
-          /* dead -> falls through to failover */
-        }
+      // Scrape rate-limit headers into the usage snapshot (any status that has them).
+      const u = parseUsage(up.headers);
+      if (u) d.usage.set(acct.label, u);
+
+      if (up.status === 401 && attempt === 0) {
+        try { await d.tokens.forceRefresh(acct.label); tried.delete(acct.label); } catch { /* dead → failover */ }
+        continue;
+      }
+      if (up.status === 429) {
+        d.cooldown.set(acct.label, model, d.cooldown.deadlineFrom(up.headers));
+        await d.state.write({ ...sessions }).catch(() => {});
         continue;
       }
 
-      // Rate limited -> cool this account down and fail over.
-      if (upstream.status === 429) {
-        await store.update(acct.label, { cooldownUntil: cooldownUntil(upstream) });
-        continue;
-      }
+      sessions[session] = { account: acct.label, lastSeen: Date.now() };
+      void d.state.write({ ...sessions }).catch(() => {});
 
-      // Success path: stream the response straight back.
       const headers: Record<string, string> = {};
-      upstream.headers.forEach((v, k) => {
-        if (k.toLowerCase() === "content-encoding") return;
-        headers[k] = v;
-      });
+      up.headers.forEach((v, k) => { if (k.toLowerCase() !== "content-encoding") headers[k] = v; });
       headers["x-proxy-account"] = acct.label;
-      res.writeHead(upstream.status, headers);
-      if (upstream.body) {
-        const reader = upstream.body.getReader();
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          res.write(value);
-        }
+      res.writeHead(up.status, headers);
+      if (up.body) {
+        const reader = up.body.getReader();
+        for (;;) { const { done, value } = await reader.read(); if (done) break; res.write(value); }
       }
       res.end();
       return;
     }
-
     res.writeHead(503, { "content-type": "application/json" });
-    res.end(JSON.stringify({ error: "all account attempts exhausted" }));
+    res.end(JSON.stringify({ error: { type: "all_attempts_exhausted" } }));
   });
 }

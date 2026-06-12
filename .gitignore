@@ -1,4 +1,6 @@
 node_modules/
 accounts.json
+auths/
+state.json
 .env
 *.log

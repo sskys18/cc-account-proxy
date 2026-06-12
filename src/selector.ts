@@ -1,78 +1,101 @@
-/**
- * Account selection is intentionally pluggable — the policy (round-robin,
- * least-recently-used, weighted, ...) is expected to keep changing. Everything
- * downstream depends only on the Selector interface, never on a concrete one.
- */
-import type { Account, CredentialStore } from "./credentialStore.js";
+import { config } from "./config.js";
+import type { Account, Usage } from "./types.js";
+import type { CooldownRegistry } from "./cooldown.js";
 
-export interface Selector {
-  /**
-   * Pick an account for this session. `exclude` lists labels already tried
-   * this request (failover). Returns null when no healthy account remains.
-   */
-  pick(sessionId: string, exclude?: Set<string>): Account | null;
+export interface UsageSource {
+  get(label: string): Usage | undefined;
 }
 
-function healthy(a: Account, now: number): boolean {
+/** Effective binding headroom (0..1) for an account, reset-aware. */
+function headroom(u: Usage | undefined, now: number): number {
+  if (!u) return 1; // unknown usage = assume free (first request)
+  const resetSoon = (resetSec: number) => resetSec * 1000 - now < config.replanLeadMs;
+  const rem5h = resetSoon(u.reset5h) ? 1 : 1 - u.used5h;
+  const rem7d = resetSoon(u.reset7d) ? 1 : 1 - u.used7d;
+  return Math.min(rem5h, rem7d);
+}
+
+function eligible(a: Account, u: Usage | undefined, model: string, cd: CooldownRegistry, now: number): boolean {
   if (a.dead) return false;
-  if (a.cooldownUntil && a.cooldownUntil > now) return false;
+  if (cd.cooling(a.label, model, now)) return false;
+  if (u && (u.used5h >= config.utilCeiling || u.used7d >= config.utilCeiling)) return false;
   return true;
 }
 
-/** Stateless rotation across all healthy accounts. */
-export class RoundRobinSelector implements Selector {
-  private store: CredentialStore;
-  private cursor = 0;
+export class CapacitySelector {
+  private store: { list(): Account[]; get(l: string): Account | undefined };
+  private usage: UsageSource;
+  private cd: CooldownRegistry;
+  private pins = new Map<string, string>(); // session -> label
+  private rrCursor = 0;
 
-  constructor(store: CredentialStore) {
+  constructor(
+    store: { list(): Account[]; get(l: string): Account | undefined },
+    usage: UsageSource,
+    cd: CooldownRegistry,
+  ) {
     this.store = store;
+    this.usage = usage;
+    this.cd = cd;
   }
 
-  pick(_sessionId: string, exclude?: Set<string>): Account | null {
+  /** Pick an account for (session, model). exclude = labels already tried. */
+  pick(session: string, model: string, exclude: Set<string> = new Set()): Account | null {
     const now = Date.now();
-    const pool = this.store
-      .list()
-      .filter((a) => healthy(a, now) && !exclude?.has(a.label));
+
+    // Sticky: keep the pinned account if still healthy enough.
+    const pinned = this.pins.get(session);
+    if (pinned && !exclude.has(pinned)) {
+      const a = this.store.get(pinned);
+      const u = this.usage.get(pinned);
+      if (a && eligible(a, u, model, this.cd, now) && headroom(u, now) >= config.repinHeadroom) {
+        return a;
+      }
+    }
+
+    const pool = this.store.list().filter(
+      (a) => !exclude.has(a.label) && eligible(a, this.usage.get(a.label), model, this.cd, now),
+    );
     if (pool.length === 0) return null;
-    const chosen = pool[this.cursor % pool.length]!;
-    this.cursor = (this.cursor + 1) % Math.max(pool.length, 1);
+
+    // Best priority tier only.
+    const topPriority = Math.max(...pool.map((a) => a.priority));
+    const tier = pool.filter((a) => a.priority === topPriority);
+
+    let chosen: Account;
+    if (config.selector === "roundrobin") {
+      tier.sort((a, b) => a.label.localeCompare(b.label));
+      chosen = tier[this.rrCursor % tier.length]!;
+      this.rrCursor++;
+    } else if (config.selector === "fillfirst") {
+      // Drain the lowest-headroom (but still eligible) account first to stagger windows.
+      chosen = tier.reduce((lo, a) =>
+        headroom(this.usage.get(a.label), now) < headroom(this.usage.get(lo.label), now) ? a : lo);
+    } else {
+      // reset-aware: most binding headroom wins; tie-break deterministic.
+      chosen = tier.reduce((best, a) => {
+        const ha = headroom(this.usage.get(a.label), now);
+        const hb = headroom(this.usage.get(best.label), now);
+        if (ha > hb) return a;
+        if (ha === hb) return a.label < best.label ? a : best;
+        return best;
+      });
+    }
+
+    this.pins.set(session, chosen.label);
     return chosen;
   }
-}
 
-/**
- * Pins a session to one account (prompt-cache economics: cache is per-account,
- * so bouncing a session wastes cache hits). Only re-picks when the pinned
- * account is unhealthy or explicitly excluded. Delegates fresh picks to a base
- * strategy so the rotation policy stays swappable.
- */
-export class StickySelector implements Selector {
-  private store: CredentialStore;
-  private base: Selector;
-  private pins = new Map<string, string>(); // sessionId -> label
-
-  constructor(store: CredentialStore, base: Selector) {
-    this.store = store;
-    this.base = base;
-  }
-
-  pick(sessionId: string, exclude?: Set<string>): Account | null {
-    const now = Date.now();
-    const pinned = this.pins.get(sessionId);
-    if (pinned && !exclude?.has(pinned)) {
-      const a = this.store.get(pinned);
-      if (a && healthy(a, now)) return a;
+  /** Earliest reset across all accounts' binding windows (epoch ms), for the
+   *  all-cooling 429 + cmux-resume signal. 0 if no usage known. */
+  earliestReset(now = Date.now()): number {
+    let min = 0;
+    for (const a of this.store.list()) {
+      const u = this.usage.get(a.label);
+      if (!u) continue;
+      const r = Math.min(u.reset5h, u.reset7d) * 1000;
+      if (r > now) min = min === 0 ? r : Math.min(min, r);
     }
-    const next = this.base.pick(sessionId, exclude);
-    if (next) this.pins.set(sessionId, next.label);
-    return next;
+    return min;
   }
-}
-
-export function buildSelector(
-  kind: "round-robin" | "sticky",
-  store: CredentialStore,
-): Selector {
-  const rr = new RoundRobinSelector(store);
-  return kind === "sticky" ? new StickySelector(store, rr) : rr;
 }

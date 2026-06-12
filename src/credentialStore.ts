@@ -1,51 +1,33 @@
-/**
- * On-disk credential store. Holds one record per account. Writes are atomic
- * (temp file + rename) because a torn write to a rotated refresh token would
- * lock us out of the account permanently.
- */
-import { readFile, writeFile, rename, chmod } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { readFile, writeFile, rename, chmod, readdir, unlink, mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import type { Account } from "./types.js";
 
-export interface Account {
-  /** Stable human label, e.g. "sskys", "work", "alt". Used as the key. */
-  label: string;
-  accessToken: string;
-  refreshToken: string;
-  /** epoch ms when accessToken expires. */
-  expiresAt: number;
-  scopes: string[];
-  subscriptionType?: string;
-  /** Set when refresh fails terminally (refresh token revoked). */
-  dead?: boolean;
-  /** epoch ms until which this account is rate-limit cooled-down. */
-  cooldownUntil?: number;
-}
-
-interface StoreShape {
-  accounts: Account[];
-}
-
+/** One JSON file per account in authsDir. Refresh touches only its own file. */
 export class CredentialStore {
-  private path: string;
-  private cache: Map<string, Account> = new Map();
+  private dir: string;
+  private cache = new Map<string, Account>();
 
-  constructor(path: string) {
-    this.path = path;
+  constructor(dir: string) {
+    this.dir = dir;
+  }
+
+  private fileFor(label: string): string {
+    return join(this.dir, `${label}.json`);
   }
 
   async load(): Promise<void> {
-    let raw: string;
-    try {
-      raw = await readFile(this.path, "utf8");
-    } catch (e: any) {
-      if (e?.code === "ENOENT") {
-        this.cache = new Map();
-        return;
+    await mkdir(this.dir, { recursive: true });
+    const files = (await readdir(this.dir)).filter((f) => f.endsWith(".json"));
+    this.cache.clear();
+    for (const f of files) {
+      try {
+        const a = JSON.parse(await readFile(join(this.dir, f), "utf8")) as Account;
+        if (a?.label) this.cache.set(a.label, a);
+      } catch {
+        /* skip malformed file */
       }
-      throw e;
     }
-    const data = JSON.parse(raw) as StoreShape;
-    this.cache = new Map(data.accounts.map((a) => [a.label, a]));
   }
 
   list(): Account[] {
@@ -56,36 +38,33 @@ export class CredentialStore {
     return this.cache.get(label);
   }
 
-  /** Insert or replace an account, then persist atomically. */
-  async upsert(account: Account): Promise<void> {
-    this.cache.set(account.label, account);
-    await this.persist();
+  async upsert(a: Account): Promise<void> {
+    this.cache.set(a.label, a);
+    await this.persist(a.label);
   }
 
-  /** Mutate one account in place and persist. Throws if label is unknown. */
   async update(label: string, patch: Partial<Account>): Promise<Account> {
     const cur = this.cache.get(label);
     if (!cur) throw new Error(`unknown account: ${label}`);
     const next = { ...cur, ...patch, label: cur.label };
     this.cache.set(label, next);
-    await this.persist();
+    await this.persist(label);
     return next;
   }
 
-  /** Remove an account and persist. No-op if absent. */
   async remove(label: string): Promise<void> {
-    if (this.cache.delete(label)) await this.persist();
+    if (this.cache.delete(label)) {
+      await unlink(this.fileFor(label)).catch(() => {});
+    }
   }
 
-  private async persist(): Promise<void> {
-    const body = JSON.stringify(
-      { accounts: [...this.cache.values()] } satisfies StoreShape,
-      null,
-      2,
-    );
-    const tmp = join(dirname(this.path), `.accounts.${process.pid}.tmp`);
-    await writeFile(tmp, body, { mode: 0o600 });
-    await rename(tmp, this.path);
-    await chmod(this.path, 0o600).catch(() => {});
+  private async persist(label: string): Promise<void> {
+    const a = this.cache.get(label);
+    if (!a) return;
+    const path = this.fileFor(label);
+    const tmp = `${path}.${randomUUID()}.tmp`; // unique → no rename race on overlap
+    await writeFile(tmp, JSON.stringify(a, null, 2), { mode: 0o600 });
+    await rename(tmp, path);
+    await chmod(path, 0o600).catch(() => {});
   }
 }

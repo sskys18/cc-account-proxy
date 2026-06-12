@@ -1,49 +1,30 @@
-/**
- * Tiny account admin CLI.
- *   npm run accounts -- list
- *   npm run accounts -- revive <label>   # clear dead + cooldown
- *   npm run accounts -- remove <label>
- */
 import { config } from "./config.js";
 import { CredentialStore } from "./credentialStore.js";
 
 async function main() {
   const [cmd, label] = process.argv.slice(2);
-  const store = new CredentialStore(config.accountsFile);
+  const store = new CredentialStore(config.authsDir);
   await store.load();
-
   switch (cmd) {
+    case undefined:
     case "list":
-    case undefined: {
-      const rows = store.list().map((a) => ({
-        label: a.label,
-        sub: a.subscriptionType ?? "?",
-        dead: !!a.dead,
-        cooldownMs: a.cooldownUntil ? Math.max(0, a.cooldownUntil - Date.now()) : 0,
-        expiresInMin: Math.round((a.expiresAt - Date.now()) / 60000),
-      }));
-      console.table(rows);
+      console.table(store.list().map((a) => ({
+        label: a.label, sub: a.subscriptionType ?? "?", priority: a.priority,
+        dead: !!a.dead, expiresInMin: Math.round((a.expiresAt - Date.now()) / 60000),
+      })));
       break;
-    }
-    case "revive": {
+    case "revive":
       if (!label) throw new Error("usage: accounts revive <label>");
-      await store.update(label, { dead: false, cooldownUntil: undefined });
+      await store.update(label, { dead: false });
       console.log(`revived ${label}`);
       break;
-    }
-    case "remove": {
+    case "remove":
       if (!label) throw new Error("usage: accounts remove <label>");
       await store.remove(label);
-      const now = store.list().map((a) => a.label).join(", ") || "(none)";
-      console.log(`removed ${label}; now: ${now}`);
+      console.log(`removed ${label}; now: ${store.list().map((a) => a.label).join(", ") || "(none)"}`);
       break;
-    }
     default:
       throw new Error(`unknown command: ${cmd}`);
   }
 }
-
-main().catch((e) => {
-  console.error(e.message);
-  process.exit(1);
-});
+main().catch((e) => { console.error(e.message); process.exit(1); });

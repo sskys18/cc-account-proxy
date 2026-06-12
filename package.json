@@ -8,7 +8,8 @@
     "start": "tsx src/index.ts",
     "dev": "tsx watch src/index.ts",
     "enroll": "tsx src/enroll.ts",
-    "accounts": "tsx src/accounts-cli.ts"
+    "accounts": "tsx src/accounts-cli.ts",
+    "test": "tsx --test test/*.test.ts"
   },
   "devDependencies": {
     "tsx": "^4.19.2",
