@@ -11,16 +11,17 @@ rotated-refresh-token persistence, dead-account handling), which lives in
 ```
 Claude Code ──▶ proxy :3000 ──▶ api.anthropic.com
                   │
-                  ├─ Selector       session → account   (pluggable: round-robin | sticky)
+                  ├─ Selector       session → account   (reset-aware | fillfirst | roundrobin)
                   ├─ TokenManager   valid token, refresh, single-flight, rotation
-                  └─ CredentialStore accounts.json (atomic write, chmod 600)
+                  └─ CredentialStore per-account JSON files (atomic write, chmod 600)
 ```
 
-- **Selector** (`src/selector.ts`) — the policy is expected to keep changing, so it's an
-  interface. `round-robin` rotates across healthy accounts; `sticky` pins a session to one
-  account (prompt cache is per-account, so bouncing wastes cache hits) and only re-picks on
-  rate-limit/death, delegating the fresh pick to the base strategy.
-- **TokenManager** — refreshes ~60s before expiry; N concurrent requests trigger ONE refresh
+- **Selector** (`src/selector.ts`)  -  the default `reset-aware` mode pins a session to a healthy
+  account while its headroom remains above the repin threshold. When choosing again, it uses
+  the highest-priority eligible accounts and prefers the account with the most rate-limit
+  headroom. Set `SELECTOR=fillfirst` to drain the eligible account with the least headroom first,
+  or `SELECTOR=roundrobin` to rotate among eligible accounts of the highest priority.
+- **TokenManager**  -  refreshes 5 minutes before expiry by default; N concurrent requests trigger ONE refresh
   (single-flight) so a rotated refresh token can't be raced into revocation; persists the new
   refresh token atomically the instant it lands; marks an account `dead` on a rejected refresh
   instead of hammering it.
@@ -40,10 +41,37 @@ npm start
 Then point Claude Code at it:
 
 ```bash
-export ANTHROPIC_BASE_URL=http://127.0.0.1:3000
+export ANTHROPIC_BASE_URL=http://127.0.0.1:3000/s/claude-work
 ```
 
-Health/inspection: `curl localhost:3000/healthz`.
+Health/inspection: `curl http://127.0.0.1:3000/healthz`.
+
+### Keep sessions separate
+
+The `/s/<session-id>` prefix gives the selector a stable session key. Use the same ID for
+requests that should stay pinned to the same account, and a different ID for an independent
+Claude Code or CMUX session. The proxy prints a per-session base URL at startup. The ID is a
+routing label, not an authentication secret.
+
+### Manage enrolled accounts
+
+```bash
+npm run accounts -- list
+npm run accounts -- revive work
+npm run accounts -- remove work
+```
+
+`revive` clears the local dead-account flag; use it only after confirming the account can
+refresh successfully. If its credential is rejected, enroll valid credentials again rather
+than repeatedly reviving it.
+
+### Local operation and credentials
+
+The proxy listens on `127.0.0.1` by default. Keep it local; it has no remote-user boundary.
+`AUTHS_DIR` defaults to `auths/` and contains one credential file per account. Protect those
+credentials and any backups like private keys; see Verify before trusting for token-file details.
+`PROXY_HOST`, `PROXY_PORT`, `AUTHS_DIR`, and `SELECTOR` are the main settings for the listener,
+credential location, and account choice.
 
 ## ⚠️ Verify before trusting
 
@@ -53,5 +81,5 @@ is correct:
 
 - `tokenEndpoint`, `clientId`, `oauthBeta` (`anthropic-beta: oauth-2025-04-20`)
 
-`accounts.json` holds live refresh tokens in plaintext — it is gitignored and written `0600`.
-Treat it like an SSH key.
+The `auths/` directory holds live access and refresh tokens in plaintext. Its per-account files
+are gitignored and written `0600`. Treat the directory and its backups like SSH keys.
